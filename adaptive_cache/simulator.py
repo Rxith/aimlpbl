@@ -4,7 +4,7 @@ from time import perf_counter
 import math
 import numpy as np
 from .features import History
-from .policies import Entry, LRU, LFU, ML
+from .policies import Entry, LRU, LFU, ML, SIEVE, S3FIFO
 from .workload import Request
 
 @dataclass
@@ -15,12 +15,15 @@ class SimulationResult:
     evictions: list[int]
 
 
-def simulate(trace: list[Request], capacity_bytes: int, policy: LRU | LFU | ML,
+def simulate(trace: list[Request], capacity_bytes: int, policy: LRU | LFU | ML | SIEVE | S3FIFO,
              hit_latency_ms: float = 1.0) -> SimulationResult:
     if not trace or capacity_bytes <= 0 or hit_latency_ms < 0 or not math.isfinite(hit_latency_ms):
         raise ValueError("Require a nonempty trace, positive capacity, and finite nonnegative hit latency")
     entries: dict[int, Entry] = {}
     history = History()
+    ranked_policy = None if isinstance(policy, (SIEVE, S3FIFO)) else policy
+    # Queue state is local to this replay, even when callers reuse a policy instance.
+    queue_policy = type(policy)() if isinstance(policy, (SIEVE, S3FIFO)) else None
     used = 0
     hits, occupancy, evictions, response = [], [], [], []
     hit_bytes = total_bytes = 0
@@ -44,16 +47,27 @@ def simulate(trace: list[Request], capacity_bytes: int, policy: LRU | LFU | ML,
         if hit:
             entry = entries[request.object_id]
             entry.last_access = i
-            entry.frequency += 1
+            if queue_policy is None:
+                entry.frequency += 1
+            else:
+                queue_policy.hit(entry)
             hit_bytes += request.size_bytes
         elif request.size_bytes <= capacity_bytes:
-            if used + request.size_bytes > capacity_bytes:
-                for victim in policy.eviction_order(entries, history, i, request.timestamp):
+            if queue_policy is not None:
+                while used + request.size_bytes > capacity_bytes:
+                    victim = queue_policy.evict(capacity_bytes)
+                    used -= entries.pop(victim).size_bytes
+                    evictions.append(victim)
+            elif ranked_policy is not None and used + request.size_bytes > capacity_bytes:
+                for victim in ranked_policy.eviction_order(entries, history, i, request.timestamp):
                     used -= entries.pop(victim).size_bytes
                     evictions.append(victim)
                     if used + request.size_bytes <= capacity_bytes:
                         break
-            entries[request.object_id] = Entry(request.object_id, request.size_bytes, i, i)
+            entry = Entry(request.object_id, request.size_bytes, i, i)
+            entries[request.object_id] = entry
+            if queue_policy is not None:
+                queue_policy.insert(entry)
             used += request.size_bytes
         policy_seconds += perf_counter() - start
         assert 0 <= used <= capacity_bytes

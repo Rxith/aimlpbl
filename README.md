@@ -1,6 +1,6 @@
 # Machine Learning-Based Adaptive Cache Management for Web Systems
 
-A reproducible college mini-project comparing **LRU**, **LFU**, and **random-forest-based cache replacement** in a trace-driven web cache. Everything runs locally using synthetic data; no APIs, credentials, datasets, or external services are needed after dependency installation. Results are simulations, not measurements of a production web server. ML is not assumed to win.
+A reproducible college mini-project comparing **LRU**, **LFU**, **ML** (random forest), **SIEVE**, and **S3-FIFO** in a trace-driven web cache. Everything runs locally using synthetic data; no APIs, credentials, datasets, or external services are needed after dependency installation. Reported response latencies are simulated.
 
 ## Problem and architecture
 
@@ -10,7 +10,7 @@ A web cache has limited byte capacity. Which objects should it retain to reduce 
 Synthetic workload → chronological 50/20/30 split
                        ├─ train → causal feature snapshots + future labels → forest
                        ├─ validation → diagnostic predictive metrics
-                       └─ held-out test → independent empty LRU / LFU / ML caches
+                       └─ held-out test → independent empty caches for all selected policies
                                           ↓
                                 per-seed metrics → aggregation, CSV, figures, dashboard
 ```
@@ -24,6 +24,16 @@ Capacity is enforced after every request. Objects larger than the cache bypass i
 - **LRU:** evict the resident with oldest last access.
 - **LFU:** count accesses **since the current insertion**, starting at one and incrementing on hits. Evict the smallest count, breaking ties by last access, then integer object ID. Counts reset after eviction/reinsertion. This is resident LFU, not lifetime LFU.
 - **ML:** rank residents by `P(reuse in the next H requests) / size_bytes` and evict the lowest value first. Ties use last access, then object ID. Rank once at the miss time and remove residents until the new object fits. Features do not depend on eviction order, so reranking after each removal would be redundant. This heuristic values expected reuse per byte; it is not an optimal packing algorithm or a prediction of exact time to next use. It does not explicitly optimize latency savings.
+- **SIEVE** keeps residents in insertion order. Hits set a visited bit. During eviction, a persistent hand scans from older to newer objects, clearing and skipping visited entries. It evicts the first unmarked entry and resumes from its successor on the next eviction, wrapping to the oldest entry when needed. [Zhang et al., NSDI 2024](https://www.usenix.org/conference/nsdi24/presentation/zhang-yazhuo)
+- **S3-FIFO** admits new objects to a small FIFO. Resident hits increment a counter capped at three. On a small-queue scan, an object with at least two hits moves to the main FIFO with its counter reset. Other small-queue victims leave a ghost entry. A miss found in the ghost queue consumes that entry and enters the main FIFO with zero hits. A main-queue scan moves positive-counter objects to the newest end and subtracts one hit each time. It evicts the first zero-counter object without recording it in the ghost queue. [Yang et al., SOSP 2023](https://doi.org/10.1145/3600006.3613147)
+
+### S3-FIFO byte limits in this simulator
+
+- For capacity `C` bytes, the small target is `ceil(C / 10)` bytes and the main target is the remainder. These are eviction thresholds. A queue can borrow unused capacity from the other queue, so any object of size at most `C` can be admitted.
+- On a cacheable miss, make room before checking for a ghost entry and inserting. While resident bytes plus the incoming size exceed `C`, start the next victim search in small if it occupies at least its target or if main is empty. Otherwise start in main. A small-queue scan processes oldest entries first. If a promotion brings main above its target, or the scan runs out of small entries, take one main victim. After each victim, recheck the incoming object's fit and select a queue again if needed.
+- The paper sizes ghost history by entry count. Here the ghost FIFO uses a separate modeled metadata budget of `max(16, floor(main_target / 8))` bytes. Each entry stores the integer ID and its accounting cost, charged as `8 + floor((id.bit_length() + 8) / 8)` bytes for bookkeeping and a signed ID. Drop the oldest IDs as needed to stay within budget and skip IDs whose charge exceeds the entire budget. Ghost entries carry no object data and do not count toward resident capacity. The metadata charge models storage and excludes Python container overhead.
+
+### Random Forest predictor
 
 The `RandomForestClassifier` uses 60 trees, maximum depth 10, minimum leaf size 4, seeded randomness, one worker, and balanced subsample class weights. Parameters are fixed before evaluation. Features are recency in seconds, counts in the last 10 and 50 requests, total observed access count, object size, mean and standard deviation of the last ten observed inter-arrival gaps, and a cold-start indicator. Recent counts include the current observed event. Times and request-index windows are distinct. History stores bounded windows and cumulative counts; one record per known object is retained. Cache residency is omitted because it depends on the policy being evaluated.
 
@@ -69,21 +79,23 @@ python -m streamlit run app.py
 # Save a local model and predictive metrics for the first selected workload/seed.
 python -m adaptive_cache train --workloads zipf --seeds 11 --requests 3000
 
-# Full paired experiment: four workloads × three seeds × three byte capacities × three policies.
+# Full paired experiment with all five policies by default.
 python -m adaptive_cache experiment --requests 3000 --seeds 11 22 33 --capacities 16384 32768 65536
 
-# Smaller end-to-end demonstration.
-python -m adaptive_cache experiment --requests 600 --objects 20 --horizon 10 --seeds 11 22 --capacities 8192 16384
+# Small comparison with one workload, seed and byte capacity.
+python -m adaptive_cache experiment --workloads zipf --requests 600 --objects 20 --horizon 10 --seeds 11 --capacities 16384 --algorithms LRU LFU ML SIEVE S3-FIFO
 ```
 
 The request count is the **whole** trace count, not the number of test requests. Each partition must contain more requests than H. Training artifacts default to ignored `artifacts/`; choose `--output` to keep separate runs. Experiment models are fitted independently per workload and seed and shared across capacities; the CLI train artifact is for inspection/reuse and is not silently loaded by experiments. Do not load untrusted joblib files.
+
+Use `--algorithms` to compare a subset, or select policies in the dashboard sidebar and click **Run simulation**. Python callers can pass the same names to `run_experiments(algorithms=...)`. Its default remains `("LRU", "LFU", "ML")`.
 
 Experiment output includes:
 
 - `results.csv`: one row per seed, workload, capacity, policy.
 - `summary.csv`: means and sample standard deviations across seeds (std is undefined for a single seed).
 - `predictive_metrics.csv`: validation/test classification metrics, sample counts, prevalence and training time (includes validation diagnostics).
-- `winners.csv`: every policy tied for highest mean object hit rate, explicitly including LRU and LFU winners.
+- `winners.csv`: every policy tied for highest mean object hit rate.
 - `configuration.json`: input parameters; plot PNGs for hit rate, mean response and backend fetches versus capacity, faceted by workload, with standard deviation bars.
 
 Workloads: uniform; Zipf popularity (default exponent 1.2); bursty (85% requests target a hot subset refreshed every 250 requests); and shifting (Zipf ranks rotate every 250 requests). Sizes default to seeded integers from 512–8192 bytes, or fixed 4096 bytes. The Python generator additionally exposes Zipf exponent, phase length and mean arrival interval. The dashboard exposes fixed/variable sizes, request count, seed count, horizon, hit latency and capacity. It runs three capacities around the selected value and offers raw CSV export.
@@ -99,7 +111,7 @@ All policies process exactly the same held-out requests with the same metadata, 
 - **Utilization:** mean post-request occupancy divided by capacity × 100 (request-weighted, not time-weighted).
 - **Policy overhead:** separately timed wall-clock bookkeeping, history extraction, admission and eviction, including RF inference when needed, summed over requests and reported per request. It excludes model training, simulator validation assertions, metrics aggregation, and simulated backend work. It is machine-dependent and **not** added to simulated response latency. Baselines share history maintenance to keep bookkeeping consistent.
 
-Small synthetic runs can favor either baseline; the winner report retains ties and does not hide losses. Hit-rate winners need not win byte hit rate or latency. Standard deviations describe variation, not statistical significance; use more seeds and paired confidence intervals before drawing strong claims. See [VALIDATION.md](VALIDATION.md) for the measured development smoke run.
+Hit-rate winners can differ from byte hit-rate or latency winners. Standard deviations describe variation, not statistical significance; use more seeds and paired confidence intervals before drawing strong claims. See [VALIDATION.md](VALIDATION.md) for the original three-policy development smoke run.
 
 ## Project structure
 
@@ -107,7 +119,7 @@ Small synthetic runs can favor either baseline; the winner report retains ties a
 adaptive_cache/
   workload.py       seeded catalogs, four workloads, chronological splitting
   simulator.py      byte accounting, retrieval semantics, metrics
-  policies.py       LRU, LFU, ML ranking
+  policies.py       LRU, LFU, ML, SIEVE and S3-FIFO eviction
   features.py       observable history and within-partition labels
   model.py          forest fitting, inference, predictive evaluation
   experiments.py    paired runs, aggregation and winners

@@ -6,7 +6,7 @@ import joblib
 from .workload import WORKLOADS, generate_trace, chronological_split
 from .model import train_model, predictive_metrics
 from .features import FEATURE_NAMES
-from .experiments import run_experiments, aggregate, winners
+from .experiments import ALGORITHMS, run_experiments, aggregate, winners
 
 
 def main() -> None:
@@ -18,6 +18,8 @@ def main() -> None:
     parser.add_argument("--seeds", type=int, nargs="+", default=[11, 22, 33])
     parser.add_argument("--workloads", nargs="+", choices=WORKLOADS, default=list(WORKLOADS))
     parser.add_argument("--capacities", type=int, nargs="+", default=[16384, 32768, 65536], help="Bytes")
+    parser.add_argument("--algorithms", nargs="+", choices=ALGORITHMS, default=list(ALGORITHMS),
+                        help="Policies to compare in an experiment (default: all five)")
     parser.add_argument("--output", type=Path, default=Path("artifacts"))
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
@@ -30,7 +32,8 @@ def main() -> None:
         print(json.dumps(report, indent=2))
     else:
         raw, predictive = run_experiments(args.workloads, args.seeds, args.capacities,
-                                         args.requests, args.objects, args.horizon)
+                                         args.requests, args.objects, args.horizon,
+                                         algorithms=args.algorithms)
         raw.to_csv(args.output / "results.csv", index=False)
         predictive.to_csv(args.output / "predictive_metrics.csv", index=False)
         summary = aggregate(raw)

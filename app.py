@@ -2,7 +2,7 @@
 import pandas as pd
 import streamlit as st
 from adaptive_cache.workload import WORKLOADS, generate_trace, chronological_split
-from adaptive_cache.experiments import run_experiments, aggregate, winners
+from adaptive_cache.experiments import ALGORITHMS, run_experiments, aggregate, winners
 
 st.set_page_config(page_title="Adaptive Web Cache Lab", page_icon="🗃️", layout="wide")
 st.title("Adaptive Web Cache Lab")
@@ -15,11 +15,13 @@ Compare traditional policies with a random forest that predicts reuse in the nex
 - **LRU:** evicts the least recently accessed resident object.
 - **LFU:** evicts the resident with the fewest accesses since insertion; ties use LRU, then object ID.
 - **ML:** evicts the lowest predicted reuse probability per byte; ties use LRU, then object ID. This size heuristic is distinct from the predictor and need not outperform either baseline.
+- **SIEVE:** keeps insertion order and marks hits as visited. An eviction scan clears and skips visited objects, then evicts the first unmarked object. The next scan resumes where the last one stopped.
+- **S3-FIFO:** puts new objects in a small FIFO queue and promotes objects with at least two hits when it scans that queue. Recently evicted small-queue IDs route repeat misses to the main queue. There, objects with remaining hits move to the back of the queue and lose one hit of credit per scan.
 
 Every run uses a 50% training / 20% validation / 30% test chronological split. Complete label horizons stay within each partition. Test caches and feature histories start empty. The model is frozen during testing; it responds to current history without online retraining.""")
 with st.sidebar:
     st.header("Experiment controls")
-    policies = st.multiselect("Algorithms", ["LRU", "LFU", "ML"], default=["LRU", "LFU", "ML"])
+    policies = st.multiselect("Algorithms", ALGORITHMS, default=ALGORITHMS)
     workload = st.selectbox("Workload", WORKLOADS, index=1)
     capacity_kib = st.slider("Cache capacity (KiB)", 4, 256, 32, 4)
     requests = st.slider("Total requests (before split)", 600, 10000, 3000, 200)
