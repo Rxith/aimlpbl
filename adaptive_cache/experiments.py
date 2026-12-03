@@ -3,8 +3,11 @@ from time import perf_counter
 import pandas as pd
 from .workload import WORKLOADS, generate_trace, chronological_split
 from .model import train_model, predictive_metrics
-from .policies import LRU, LFU, ML
+from .policies import LRU, LFU, ML, SIEVE, S3FIFO
 from .simulator import simulate
+
+_POLICIES = {policy.name: policy for policy in (LRU, LFU, ML, SIEVE, S3FIFO)}
+ALGORITHMS = tuple(_POLICIES)
 
 METRICS = ["hit_rate_pct", "miss_rate_pct", "backend_accesses", "average_response_ms",
            "p95_response_ms", "byte_hit_rate_pct", "cache_utilization_pct",
@@ -17,7 +20,7 @@ def run_experiments(workloads=WORKLOADS, seeds=(11, 22, 33),
                     variable_sizes=True, algorithms=("LRU", "LFU", "ML")) -> tuple[pd.DataFrame, pd.DataFrame]:
     if not workloads or not seeds or not capacities or not algorithms:
         raise ValueError("Select at least one workload, seed, capacity and algorithm")
-    if any(a not in ("LRU", "LFU", "ML") for a in algorithms):
+    if any(a not in _POLICIES for a in algorithms):
         raise ValueError("Unknown algorithm")
     rows, predictions = [], []
     for kind in workloads:
@@ -35,8 +38,7 @@ def run_experiments(workloads=WORKLOADS, seeds=(11, 22, 33),
                                         "training_seconds": training_seconds, **metrics})
             for capacity in capacities:
                 for name in algorithms:
-                    policy = {"LRU": LRU, "LFU": LFU}.get(name)
-                    instance = ML(model) if name == "ML" else policy()
+                    instance = ML(model) if name == "ML" else _POLICIES[name]()
                     # Each call starts with empty cache AND empty observable history.
                     result = simulate(test, capacity, instance, hit_latency_ms)
                     rows.append({"workload": kind, "seed": seed, **result.metrics})
